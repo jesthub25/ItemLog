@@ -1,0 +1,78 @@
+name: Sunucu testleri
+
+# Gerçek sunucuları başlatıp botlarla dener. (Çalıştıran kişi Minecraft EULA'sını kabul etmiş sayılır.)
+on:
+  push:
+    paths: [ 'src/**', 'pom.xml', 'test/**', '.github/workflows/test.yml' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  jar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '17', cache: maven }
+      - run: mvn -B -ntp clean package
+      - uses: actions/upload-artifact@v5
+        with: { name: plugin, path: target/ItemLog-*.jar }
+
+  server:
+    needs: jar
+    name: ${{ matrix.platform }} ${{ matrix.mc }} (Java ${{ matrix.java }}, ${{ matrix.db || 'sqlite' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: spigot, mc: 1.16.5,  java: 8 }
+          - { platform: spigot, mc: 1.20.1,  java: 17 }
+          - { platform: spigot, mc: 1.21.11, java: 21 }
+          - { platform: paper,  mc: 1.16.5,  java: 11 }
+          - { platform: paper,  mc: 1.17.1,  java: 17 }
+          - { platform: paper,  mc: 1.18.2,  java: 17 }
+          - { platform: paper,  mc: 1.19.4,  java: 17 }
+          - { platform: paper,  mc: 1.20.4,  java: 17 }
+          - { platform: paper,  mc: 1.20.6,  java: 21 }
+          - { platform: paper,  mc: 1.21.1,  java: 21 }
+          - { platform: paper,  mc: 1.21.4,  java: 21 }
+          - { platform: paper,  mc: 1.21.8,  java: 21 }
+          - { platform: paper,  mc: 1.21.11, java: 21 }
+          - { platform: purpur, mc: 1.16.5,  java: 11 }
+          - { platform: purpur, mc: 1.21.11, java: 21 }
+          - { platform: paper,  mc: 1.16.5,  java: 11, db: mysql }
+          - { platform: paper,  mc: 1.21.11, java: 21, db: mysql }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with: { name: plugin, path: plugin }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: '${{ matrix.java }}' }
+      - uses: actions/setup-node@v5
+        with: { node-version: '22' }
+      - uses: actions/cache@v4
+        if: matrix.platform == 'spigot'
+        with: { path: jars, key: 'spigot-${{ matrix.mc }}-1' }
+      - name: Sunucu JAR'ı
+        run: test/integration/fetch-server.sh ${{ matrix.platform }} ${{ matrix.mc }} "$PWD/jars/server.jar"
+      - name: MySQL
+        if: matrix.db == 'mysql'
+        run: sudo systemctl start mysql && mysql -h127.0.0.1 -uroot -proot -e 'SELECT VERSION()'
+      - name: Test
+        working-directory: test/integration
+        env:
+          MC_VERSION: ${{ matrix.mc }}
+          DB: ${{ matrix.db || 'sqlite' }}
+          SERVER_JAR: ${{ github.workspace }}/jars/server.jar
+          WORK_DIR: ${{ github.workspace }}/run
+        run: |
+          npm install --no-audit --no-fund --silent
+          PLUGIN_JAR=$(ls $GITHUB_WORKSPACE/plugin/ItemLog-*.jar) node run.js

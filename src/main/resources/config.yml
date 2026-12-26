@@ -27,7 +27,7 @@ database:
     database: itemlog
     username: root
     password: ''
-    # Eş zamanlı bağlantı sayısı (3–10 arası önerilir)
+    # En fazla eş zamanlı bağlantı (2–32; çoğu sunucuya 5 yeter)
     pool-size: 5
     # Havuzdan bağlantı beklerken en fazla kaç ms beklensin
     connection-timeout: 5000
@@ -40,7 +40,7 @@ database:
 settings:
   # Hangi olaylar loglansın?
   log-drops: true          # Oyuncunun yere item atması (Q / envanterden sürükleme)
-  log-pickups: true        # Oyuncunun yerden item alması
+  log-pickups: true        # Oyuncunun yerden item alması (kapatılırsa kimin aldığı ve takas geçmişi de tutulmaz)
   log-deaths: true         # Ölünce düşen itemler
 
   # Kimsenin atmadığı (mob düşüşü, sandık kırılması vb.) takipli itemler
@@ -52,9 +52,6 @@ settings:
 
   # Kaç günden eski kayıtlar otomatik silinsin? 0 = asla silme
   retention-days: 0
-
-  # Tab tamamlama için oyuncu adı önbelleği kaç saniyede bir yenilensin
-  name-cache-refresh-seconds: 300
 
   # Tarih biçimi (Java DateTimeFormatter) ve saat dilimi
   # timezone: "system" ya da örn. "Europe/Istanbul"

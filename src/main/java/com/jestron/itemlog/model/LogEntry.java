@@ -33,6 +33,27 @@ public final class LogEntry {
     private String entityUUID;
     private int    linkedId = -1;
 
+    public LogEntry copy() {
+        LogEntry e = new LogEntry();
+        e.id = id;
+        e.eventType = eventType;
+        e.playerUUID = playerUUID;
+        e.playerName = playerName;
+        e.relatedUUID = relatedUUID;
+        e.relatedName = relatedName;
+        e.itemMaterial = itemMaterial;
+        e.itemAmount = itemAmount;
+        e.itemSerialized = itemSerialized;
+        e.world = world;
+        e.locX = locX;
+        e.locY = locY;
+        e.locZ = locZ;
+        e.timestamp = timestamp;
+        e.entityUUID = entityUUID;
+        e.linkedId = linkedId;
+        return e;
+    }
+
     public boolean isDropType() {
         return DROP.equals(eventType) || DEATH_DROP.equals(eventType);
     }

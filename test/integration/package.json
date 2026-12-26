@@ -1,0 +1,7 @@
+{
+  "name": "itemlog-integration-test",
+  "private": true,
+  "description": "Gerçek bir sunucu başlatır, botlarla ItemLog'u uçtan uca dener.",
+  "scripts": { "test": "node run.js" },
+  "dependencies": { "mineflayer": "4.39.1" }
+}

@@ -4,9 +4,9 @@ import com.jestron.itemlog.ItemLog;
 import com.jestron.itemlog.config.Settings;
 import com.jestron.itemlog.model.LogEntry;
 import com.jestron.itemlog.service.LogService;
+import com.jestron.itemlog.service.LogService.Actor;
 import org.bukkit.Location;
-import org.bukkit.World;
-import org.bukkit.entity.Entity;
+import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -14,9 +14,11 @@ import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.ItemMergeEvent;
+import org.bukkit.event.entity.ItemSpawnEvent;
 import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
 
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -29,14 +31,37 @@ import java.util.List;
  */
 public final class TrackingListener implements Listener {
 
-    private static final double DEATH_SCAN_RADIUS = 6.0D;
+    private static final double DEATH_DROP_RANGE_SQ = 6.0D * 6.0D;
+
+    /** Ölen oyuncunun henüz yere düşmemiş takipli itemleri (aynı tick içinde boşalır). */
+    private static final class PendingDeath {
+        final Actor who;
+        final Location loc;
+        final List<ItemStack> stacks;
+        final boolean keepInventory;
+
+        PendingDeath(Actor who, Location loc, List<ItemStack> stacks, boolean keepInventory) {
+            this.who = who;
+            this.loc = loc;
+            this.stacks = stacks;
+            this.keepInventory = keepInventory;
+        }
+    }
 
     private final ItemLog plugin;
     private final LogService logs;
+    /** Atma kaydı olan yer itemlerini işaretler; kaydı olmayan (mob, çiftlik) birleşmelerde veritabanına gidilmez. */
+    private final NamespacedKey loggedKey;
+    private final List<PendingDeath> deaths = new ArrayList<>();
 
     public TrackingListener(ItemLog plugin, LogService logs) {
         this.plugin = plugin;
         this.logs = logs;
+        this.loggedKey = new NamespacedKey(plugin, "logged");
+    }
+
+    private void mark(Item item) {
+        item.getPersistentDataContainer().set(loggedKey, PersistentDataType.BYTE, (byte) 1);
     }
 
     // ── Atma ───────────────────────────────────────────────────────────────
@@ -53,9 +78,8 @@ public final class TrackingListener implements Listener {
         Location loc = entity.getLocation();
         if (!s.isInZone(loc)) return;
 
-        Player p = event.getPlayer();
-        logs.logDrop(LogEntry.DROP, p.getUniqueId().toString(), p.getName(), entity.getUniqueId().toString(),
-                stack.clone(), loc.getWorld().getName(), loc.getX(), loc.getY(), loc.getZ());
+        mark(entity);
+        logs.logDrop(LogEntry.DROP, new Actor(event.getPlayer()), entity.getUniqueId(), stack.clone(), loc);
     }
 
     // ── Alma ───────────────────────────────────────────────────────────────
@@ -67,76 +91,84 @@ public final class TrackingListener implements Listener {
         if (!s.isLogPickups()) return;
 
         Item entity = event.getItem();
+        // Sunucu bu olaydan önce yığını envantere sığan miktara indirir: getAmount() = gerçekten alınan.
         ItemStack stack = entity.getItemStack();
         if (!s.isTracked(stack.getType())) return;
 
-        Player p = (Player) event.getEntity();
-        ItemStack copy = stack.clone();
-        int taken = stack.getAmount() - Math.max(0, event.getRemaining());
-        if (taken > 0 && taken < stack.getAmount()) copy.setAmount(taken);
-
-        Location loc = entity.getLocation();
-        // Bölge kontrolü yazma thread'inde yapılır: bölge içinde atılmış bir item
+        // Bölge filtresi serviste uygulanır: bölge içinde atılmış bir item
         // bölge dışında alınırsa da zincir tamamlanmalı.
-        logs.logPickup(p.getUniqueId().toString(), p.getName(), entity.getUniqueId().toString(),
-                copy, loc.getWorld().getName(), loc.getX(), loc.getY(), loc.getZ());
+        logs.logPickup(new Actor((Player) event.getEntity()), entity.getUniqueId(), stack.clone(),
+                Math.max(0, event.getRemaining()), entity.getLocation());
     }
 
     // ── Birleşme (aynı itemler yerde tek yığına dönüşür) ───────────────────
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onMerge(ItemMergeEvent event) {
-        Settings s = plugin.getConfigManager().get();
-        if (!s.isTracked(event.getEntity().getItemStack().getType())) return;
-        logs.reassignEntity(event.getEntity().getUniqueId().toString(), event.getTarget().getUniqueId().toString());
+        Item from = event.getEntity();
+        if (!plugin.getConfigManager().get().isTracked(from.getItemStack().getType())) return;
+        if (!from.getPersistentDataContainer().has(loggedKey, PersistentDataType.BYTE)) return;
+        Item to = event.getTarget();
+        mark(to);
+        logs.reassignEntity(from.getUniqueId(), to.getUniqueId());
     }
 
     // ── Ölüm ───────────────────────────────────────────────────────────────
 
-    @EventHandler(priority = EventPriority.MONITOR)
+    // Paper'da ölüm iptal edilebilir (Spigot'ta edilemez, orada ignoreCancelled etkisizdir).
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onDeath(PlayerDeathEvent event) {
         Settings s = plugin.getConfigManager().get();
-        if (!s.isLogDeaths() || event.getKeepInventory()) return;
+        if (!s.isLogDeaths() || event.getDrops().isEmpty()) return;
 
-        final Player dead = event.getEntity();
-        final Location deathLoc = dead.getLocation().clone();
-        if (!s.isInZone(deathLoc)) return;
-
-        final List<ItemStack> tracked = new ArrayList<>();
+        List<ItemStack> tracked = null;
         for (ItemStack stack : event.getDrops()) {
-            if (stack != null && s.isTracked(stack.getType())) tracked.add(stack.clone());
+            if (stack == null || !s.isTracked(stack.getType())) continue;
+            if (tracked == null) tracked = new ArrayList<>();
+            tracked.add(stack.clone());
         }
-        if (tracked.isEmpty()) return;
+        if (tracked == null) return;
 
-        final String uuid = dead.getUniqueId().toString();
-        final String name = dead.getName();
+        Player dead = event.getEntity();
+        Location loc = dead.getLocation();
+        if (!s.isInZone(loc)) return;
 
-        // Item entity'leri olay bittikten sonra aynı tick içinde oluşur; 1 tick sonra eşleştir.
-        plugin.getServer().getScheduler().runTask(plugin, () -> {
-            World world = deathLoc.getWorld();
-            if (world == null) return;
+        // Sunucu itemleri bu olaydan hemen sonra tek tek yere bırakır; onSpawn her birini
+        // doğduğu anda yakalar. Bir sonraki tick'te eşleşmeyen kaldıysa konumsuz bağla.
+        final PendingDeath death = new PendingDeath(new Actor(dead), loc, tracked, event.getKeepInventory());
+        deaths.add(death);
+        plugin.getServer().getScheduler().runTask(plugin, () -> flush(death));
+    }
 
-            List<Item> candidates = new ArrayList<>();
-            for (Entity e : world.getNearbyEntities(deathLoc, DEATH_SCAN_RADIUS, DEATH_SCAN_RADIUS, DEATH_SCAN_RADIUS)) {
-                if (e instanceof Item && e.isValid() && e.getTicksLived() <= 40) candidates.add((Item) e);
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSpawn(ItemSpawnEvent event) {
+        if (deaths.isEmpty()) return;   // ölüm yoksa her item doğumunda tek kontrol
+        Item entity = event.getEntity();
+        Location loc = entity.getLocation();
+        ItemStack stack = entity.getItemStack();
+
+        for (PendingDeath d : deaths) {
+            if (loc.getWorld() != d.loc.getWorld() || loc.distanceSquared(d.loc) > DEATH_DROP_RANGE_SQ) continue;
+            for (Iterator<ItemStack> it = d.stacks.iterator(); it.hasNext(); ) {
+                ItemStack expected = it.next();
+                if (expected.getAmount() != stack.getAmount() || !expected.isSimilar(stack)) continue;
+                it.remove();
+                mark(entity);
+                logs.logDrop(LogEntry.DEATH_DROP, d.who, entity.getUniqueId(), expected, loc);
+                return;
             }
+        }
+    }
 
-            for (ItemStack stack : tracked) {
-                Item match = null;
-                for (Iterator<Item> it = candidates.iterator(); it.hasNext(); ) {
-                    Item candidate = it.next();
-                    ItemStack cs = candidate.getItemStack();
-                    if (cs.getAmount() == stack.getAmount() && cs.isSimilar(stack)) {
-                        match = candidate;
-                        it.remove();
-                        break;
-                    }
-                }
-                Location l = match != null ? match.getLocation() : deathLoc;
-                logs.logDrop(LogEntry.DEATH_DROP, uuid, name,
-                        match != null ? match.getUniqueId().toString() : null,
-                        stack, world.getName(), l.getX(), l.getY(), l.getZ());
-            }
-        });
+    /** Kapanışta da çağrılır ki aynı tick'te ölen oyuncunun kaydı kaybolmasın. */
+    public void flushAll() {
+        for (PendingDeath d : new ArrayList<>(deaths)) flush(d);
+    }
+
+    private void flush(PendingDeath d) {
+        if (!deaths.remove(d) || d.keepInventory) return;   // envanter korunduysa yere düşen bir şey yok
+        for (ItemStack stack : d.stacks) {
+            logs.logDrop(LogEntry.DEATH_DROP, d.who, null, stack, d.loc);
+        }
     }
 }

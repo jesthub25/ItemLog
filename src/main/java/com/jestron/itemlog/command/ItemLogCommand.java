@@ -10,8 +10,9 @@ import org.bukkit.command.CommandSender;
 import org.bukkit.command.TabCompleter;
 import org.bukkit.entity.Player;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -149,9 +150,22 @@ public final class ItemLogCommand implements CommandExecutor, TabCompleter {
             return;
         }
         Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-            final String[] found = plugin.getDatabase().findPlayer(name);
-            Bukkit.getScheduler().runTask(plugin, () -> {
+            String[] result = null;
+            String failure = null;
+            try {
+                result = plugin.getDatabase().findPlayer(name);
+            } catch (SQLException ex) {
+                failure = ex.getMessage();
+                plugin.getLogger().warning("Oyuncu aranırken veritabanı hatası: " + failure);
+            }
+            final String[] found = result;
+            final boolean failed = failure != null;
+            plugin.sync(() -> {
                 if (!viewer.isOnline()) return;
+                if (failed) {
+                    msg(viewer, "&cVeritabanına erişilemedi, ayrıntı konsolda.");
+                    return;
+                }
                 if (found == null) {
                     msg(viewer, "&f" + name + " &cadlı oyuncuya ait hiç kayıt bulunamadı.");
                     return;
@@ -173,7 +187,13 @@ public final class ItemLogCommand implements CommandExecutor, TabCompleter {
             msg(sender, "&cBu komutu kullanma yetkiniz yok. &7(itemlog.reload)");
             return;
         }
-        plugin.reloadPlugin();
+        try {
+            plugin.reloadPlugin();
+        } catch (Exception ex) {
+            msg(sender, "&cconfig.yml okunamadı, eski ayarlar geçerli kalıyor. Yazım hatası:");
+            sender.sendMessage(String.valueOf(ex.getMessage()));
+            return;
+        }
         Settings s = plugin.getConfigManager().get();
         msg(sender, "&aKonfigürasyon yeniden yüklendi.");
         sender.sendMessage(Text.color("&7Veritabanı: &f" + plugin.getDatabase().getTypeName()
@@ -207,7 +227,7 @@ public final class ItemLogCommand implements CommandExecutor, TabCompleter {
     @Override
     public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (command.getName().equalsIgnoreCase("itemlogreload") || !sender.hasPermission("itemlog.use")) {
-            return Collections.emptyList();
+            return new ArrayList<>();
         }
         if (args.length == 1) {
             Set<String> out = new LinkedHashSet<>();
@@ -222,9 +242,9 @@ public final class ItemLogCommand implements CommandExecutor, TabCompleter {
         if (args.length == 2) {
             if (sender.hasPermission("itemlog.takas") && "takas".startsWith(args[1].toLowerCase(Locale.ROOT))
                     && !args[0].equalsIgnoreCase("reload")) {
-                return Collections.singletonList("takas");
+                return new ArrayList<>(Arrays.asList("takas"));
             }
-            return Collections.emptyList();
+            return new ArrayList<>();
         }
         if (args.length == 3 && args[1].equalsIgnoreCase("takas")
                 && sender.hasPermission("itemlog.takas") && sender.hasPermission("itemlog.others")) {
@@ -232,7 +252,7 @@ public final class ItemLogCommand implements CommandExecutor, TabCompleter {
             addNames(out, args[2].toLowerCase(Locale.ROOT));
             return new ArrayList<>(out);
         }
-        return Collections.emptyList();
+        return new ArrayList<>();
     }
 
     private void addNames(Set<String> out, String prefix) {
@@ -240,9 +260,6 @@ public final class ItemLogCommand implements CommandExecutor, TabCompleter {
             if (out.size() >= MAX_SUGGESTIONS) return;
             if (p.getName().toLowerCase(Locale.ROOT).startsWith(prefix)) out.add(p.getName());
         }
-        for (String n : plugin.getNameCache()) {
-            if (out.size() >= MAX_SUGGESTIONS) return;
-            if (n.toLowerCase(Locale.ROOT).startsWith(prefix)) out.add(n);
-        }
+        plugin.getNameCache().collect(out, prefix, MAX_SUGGESTIONS);
     }
 }

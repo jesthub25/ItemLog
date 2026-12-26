@@ -2,39 +2,50 @@ package com.jestron.itemlog.database;
 
 import com.jestron.itemlog.ItemLog;
 import com.jestron.itemlog.model.LogEntry;
-import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.ConfigurationSection;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTransientException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.logging.Level;
 
 /**
  * SQLite ve MySQL için ortak SQL katmanı.
  *
  * Her işlem {@link #withConnection} üzerinden yürür; alt sınıf bağlantının
  * nasıl alınıp bırakılacağına (SQLite: kilit + tek bağlantı, MySQL: havuz)
- * karar verir. Hiçbir metod bağlantıyı kendisi kapatmaz.
+ * karar verir. Yazmalar {@link #runBatch} ile tek transaction içinde yapılır.
  *
- * Tüm public metodlar thread-safe'dir ve ana thread'den ÇAĞRILMAMALIDIR.
+ * Tüm public metodlar thread-safe'dir ve ana thread'den ÇAĞRILMAMALIDIR
+ * (açılıştaki connect hariç).
  */
 public abstract class Database {
 
     protected static final String TABLE = "item_logs";
 
-    private static final String COLUMNS =
-            "id,event_type,player_uuid,player_name,related_uuid,related_name,item_material,"
-            + "item_amount,item_serialized,world,loc_x,loc_y,loc_z,timestamp,entity_uuid,linked_id";
+    /** Liste ekranı ve zincir eşleştirme için: büyük item verisi (item_serialized) okunmaz. */
+    private static final String LIGHT_COLUMNS =
+            "t.id,t.event_type,t.player_uuid,t.player_name,t.related_uuid,t.related_name,t.item_material,"
+            + "t.item_amount,t.world,t.loc_x,t.loc_y,t.loc_z,t.timestamp,t.entity_uuid,t.linked_id";
+
+    private static final String DROP_TYPES = "('DROP','DEATH_DROP')";
 
     @FunctionalInterface
     protected interface SqlFunction<T> {
         T apply(Connection c) throws SQLException;
+    }
+
+    /** Yazma kuyruğundaki tek iş. Bağlantı koparsa tekrar çalıştırılabilir; bu yüzden yan etkisiz olmalıdır. */
+    @FunctionalInterface
+    public interface WriteOp {
+        void run(WriteBatch batch) throws SQLException;
     }
 
     protected final ItemLog plugin;
@@ -45,8 +56,7 @@ public abstract class Database {
 
     // ── Fabrika ────────────────────────────────────────────────────────────
 
-    public static Database create(ItemLog plugin) {
-        FileConfiguration c = plugin.getConfig();
+    public static Database create(ItemLog plugin, ConfigurationSection c) {
         String type = c.getString("database.type", "sqlite").trim().toLowerCase(Locale.ROOT);
         if (type.equals("mysql") || type.equals("mariadb")) {
             return new MySQLDatabase(plugin,
@@ -78,8 +88,9 @@ public abstract class Database {
 
     protected abstract <T> T withConnection(SqlFunction<T> fn) throws SQLException;
 
-    /** INSERT sonrası üretilen id'yi aynı bağlantı üzerinden döndürür. */
-    protected abstract int lastInsertId(Connection c, PreparedStatement ps) throws SQLException;
+    protected abstract void createIndex(Connection c, String name, String columns) throws SQLException;
+
+    protected abstract void dropIndex(Connection c, String name) throws SQLException;
 
     // ── Şema ───────────────────────────────────────────────────────────────
 
@@ -112,128 +123,125 @@ public abstract class Database {
             createIndex(c, "idx_il_related_ts", "related_uuid, timestamp");
             createIndex(c, "idx_il_entity",     "entity_uuid");
             createIndex(c, "idx_il_ts",         "timestamp");
-            createIndex(c, "idx_il_pname",      my ? "player_name"  : "player_name COLLATE NOCASE");
-            createIndex(c, "idx_il_rname",      my ? "related_name" : "related_name COLLATE NOCASE");
+            createIndex(c, "idx_il_pname",      "player_name" + nocase());
+            createIndex(c, "idx_il_rname",      "related_name" + nocase());
+            // 1.0'dan kalan, yukarıdakilerin yerini aldığı indexler: her yazmayı boşuna yavaşlatır.
+            dropIndex(c, "idx_il_player");
+            dropIndex(c, "idx_il_related");
+            dropIndex(c, "idx_il_type");
             return null;
         });
     }
 
-    protected void createIndex(Connection c, String name, String columns) throws SQLException {
-        try (Statement st = c.createStatement()) {
-            st.executeUpdate("CREATE INDEX IF NOT EXISTS " + name + " ON " + TABLE + "(" + columns + ")");
-        }
+    private String nocase() {
+        return isMySQL() ? "" : " COLLATE NOCASE";   // MySQL varsayılanı zaten harf duyarsız
     }
 
     // ── Yazma ──────────────────────────────────────────────────────────────
 
-    /** @return üretilen id veya hata halinde -1 */
-    public int insert(final LogEntry e) {
-        final String sql = "INSERT INTO " + TABLE
-                + " (event_type,player_uuid,player_name,related_uuid,related_name,item_material,item_amount,"
-                + "item_serialized,world,loc_x,loc_y,loc_z,timestamp,entity_uuid,linked_id)"
-                + " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
-        try {
-            return withConnection(c -> {
-                try (PreparedStatement ps = c.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-                    ps.setString(1, e.getEventType());
-                    ps.setString(2, e.getPlayerUUID());
-                    ps.setString(3, e.getPlayerName());
-                    ps.setString(4, e.getRelatedUUID());
-                    ps.setString(5, e.getRelatedName());
-                    ps.setString(6, e.getItemMaterial());
-                    ps.setInt(7, e.getItemAmount());
-                    ps.setString(8, e.getItemSerialized());
-                    ps.setString(9, e.getWorld());
-                    ps.setDouble(10, e.getLocX());
-                    ps.setDouble(11, e.getLocY());
-                    ps.setDouble(12, e.getLocZ());
-                    ps.setLong(13, e.getTimestamp());
-                    ps.setString(14, e.getEntityUUID());
-                    ps.setInt(15, e.getLinkedId());
-                    ps.executeUpdate();
-                    return lastInsertId(c, ps);
+    /** Tüm işleri tek transaction'da yazar: ya hepsi yazılır ya hiçbiri. */
+    public void runBatch(final List<WriteOp> ops) throws SQLException {
+        withConnection(c -> {
+            c.setAutoCommit(false);
+            try (WriteBatch batch = new WriteBatch(c, isMySQL())) {
+                for (WriteOp op : ops) op.run(batch);
+                c.commit();
+            } catch (SQLException | RuntimeException ex) {
+                try {
+                    c.rollback();
+                } catch (SQLException ignored) {
                 }
-            });
-        } catch (SQLException ex) {
-            error("insert", ex);
-            return -1;
-        }
-    }
-
-    /** Bir atma kaydını alan kişiyle ve alış kaydıyla ilişkilendirir. */
-    public void linkDrop(final int dropId, final int pickupId, final String pickerUUID, final String pickerName) {
-        update("linkDrop", "UPDATE " + TABLE + " SET linked_id=?, related_uuid=?, related_name=? WHERE id=?",
-                pickupId, pickerUUID, pickerName, dropId);
-    }
-
-    /** Item birleşmesinde (ItemMergeEvent) bekleyen düşüş kayıtlarını hedef entity'ye taşır. */
-    public void reassignEntity(final String oldEntity, final String newEntity) {
-        update("reassignEntity", "UPDATE " + TABLE + " SET entity_uuid=? WHERE entity_uuid=? AND related_uuid IS NULL"
-                + " AND event_type IN ('DROP','DEATH_DROP')", newEntity, oldEntity);
-    }
-
-    public int purgeBefore(final long timestamp) {
-        try {
-            return withConnection(c -> {
-                try (PreparedStatement ps = c.prepareStatement("DELETE FROM " + TABLE + " WHERE timestamp < ?")) {
-                    ps.setLong(1, timestamp);
-                    return ps.executeUpdate();
+                throw ex;
+            } finally {
+                try {
+                    c.setAutoCommit(true);
+                } catch (SQLException ignored) {
                 }
-            });
-        } catch (SQLException ex) {
-            error("purgeBefore", ex);
-            return 0;
+            }
+            return null;
+        });
+    }
+
+    /** Geçici sorun mu (bağlantı koptu, kilitli, deadlock)? Öyleyse aynı iş tekrar denenmeli. */
+    public static boolean isRetryable(SQLException ex) {
+        for (Throwable t = ex; t != null; t = t.getCause()) {
+            if (t instanceof SQLTransientException || t instanceof SQLRecoverableException
+                    || t instanceof SQLNonTransientConnectionException) return true;
+            if (t instanceof SQLException) {
+                String state = ((SQLException) t).getSQLState();
+                if (state != null && (state.startsWith("08") || state.equals("40001"))) return true;
+            }
+            String m = t.getMessage();
+            if (m != null && (m.contains("SQLITE_BUSY") || m.contains("SQLITE_LOCKED"))) return true;
+            if (t.getCause() == t) break;
         }
+        return false;
     }
 
     // ── Okuma ──────────────────────────────────────────────────────────────
 
-    /** Bu entity için henüz kimsenin almadığı DROP / DEATH_DROP kayıtları (eskiden yeniye). */
-    public List<LogEntry> findPendingDrops(String entityUUID) {
-        if (entityUUID == null) return Collections.emptyList();
-        return queryList("findPendingDrops", "SELECT " + COLUMNS + " FROM " + TABLE
-                + " WHERE entity_uuid=? AND related_uuid IS NULL AND event_type IN ('DROP','DEATH_DROP')"
-                + " ORDER BY id ASC LIMIT 32", entityUUID);
+    /** Tam kayıt (item verisi dahil) veya null. */
+    public LogEntry getById(final int id) throws SQLException {
+        return withConnection(c -> {
+            try (PreparedStatement ps = c.prepareStatement("SELECT " + LIGHT_COLUMNS + ",t.item_serialized FROM "
+                    + TABLE + " t WHERE t.id=?")) {
+                ps.setInt(1, id);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) return null;
+                    LogEntry e = map(rs);
+                    e.setItemSerialized(rs.getString("item_serialized"));
+                    return e;
+                }
+            }
+        });
     }
 
-    public LogEntry getById(int id) {
-        List<LogEntry> list = queryList("getById",
-                "SELECT " + COLUMNS + " FROM " + TABLE + " WHERE id=?", id);
-        return list.isEmpty() ? null : list.get(0);
+    /** Oyuncunun atan/alan/ölen olarak geçtiği kayıtlar, yeniden eskiye. */
+    public List<LogEntry> getPlayerLogs(String uuid, List<String> types, int limit, int offset) throws SQLException {
+        String filter = typeFilter(types);
+        List<Object> p = new ArrayList<>();
+        p.add(uuid);
+        p.addAll(types);
+        p.add(limit + offset);
+        p.add(uuid);
+        p.add(uuid);
+        p.addAll(types);
+        p.add(limit + offset);
+        return queryPage("player_uuid=?" + filter, "related_uuid=? AND player_uuid<>?" + filter, p, limit, offset);
     }
 
-    public List<LogEntry> getPlayerLogs(String uuid, List<String> types, int limit, int offset) {
-        List<Object> params = new ArrayList<>();
-        params.add(uuid);
-        params.add(uuid);
-        String filter = typeFilter(types, params);
-        params.add(limit);
-        params.add(offset);
-        return queryList("getPlayerLogs", "SELECT " + COLUMNS + " FROM " + TABLE
-                + " WHERE (player_uuid=? OR related_uuid=?)" + filter
-                + " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?", params.toArray());
+    public int countPlayerLogs(String uuid, List<String> types) throws SQLException {
+        String filter = typeFilter(types);
+        List<Object> p = new ArrayList<>();
+        p.add(uuid);
+        p.addAll(types);
+        p.add(uuid);
+        p.add(uuid);
+        p.addAll(types);
+        return queryCount("player_uuid=?" + filter, "related_uuid=? AND player_uuid<>?" + filter, p);
     }
 
-    public int countPlayerLogs(String uuid, List<String> types) {
-        List<Object> params = new ArrayList<>();
-        params.add(uuid);
-        params.add(uuid);
-        String filter = typeFilter(types, params);
-        return queryInt("countPlayerLogs", "SELECT COUNT(*) FROM " + TABLE
-                + " WHERE (player_uuid=? OR related_uuid=?)" + filter, params.toArray());
+    /** a → b ve b → a yönündeki tamamlanmış transferler. */
+    public List<LogEntry> getTradeLogs(String a, String b, int limit, int offset) throws SQLException {
+        String where = "player_uuid=? AND related_uuid=? AND event_type IN " + DROP_TYPES;
+        List<Object> p = new ArrayList<>();
+        p.add(a);
+        p.add(b);
+        p.add(limit + offset);
+        p.add(b);
+        p.add(a);
+        p.add(limit + offset);
+        return queryPage(where, where, p, limit, offset);
     }
 
-    public List<LogEntry> getTradeLogs(String a, String b, int limit, int offset) {
-        return queryList("getTradeLogs", "SELECT " + COLUMNS + " FROM " + TABLE
-                + " WHERE event_type IN ('DROP','DEATH_DROP')"
-                + " AND ((player_uuid=? AND related_uuid=?) OR (player_uuid=? AND related_uuid=?))"
-                + " ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?", a, b, b, a, limit, offset);
-    }
-
-    public int countTradeLogs(String a, String b) {
-        return queryInt("countTradeLogs", "SELECT COUNT(*) FROM " + TABLE
-                + " WHERE event_type IN ('DROP','DEATH_DROP')"
-                + " AND ((player_uuid=? AND related_uuid=?) OR (player_uuid=? AND related_uuid=?))", a, b, b, a);
+    public int countTradeLogs(String a, String b) throws SQLException {
+        String where = "player_uuid=? AND related_uuid=? AND event_type IN " + DROP_TYPES;
+        List<Object> p = new ArrayList<>();
+        p.add(a);
+        p.add(b);
+        p.add(b);
+        p.add(a);
+        return queryCount(where, where, p);
     }
 
     /**
@@ -242,20 +250,14 @@ public abstract class Database {
      *
      * @return {uuid, gerçekİsim} veya null
      */
-    public String[] findPlayer(final String name) {
-        final String nocase = isMySQL() ? "" : " COLLATE NOCASE";
-        try {
-            return withConnection(c -> {
-                String[] r = findIn(c, "SELECT player_uuid, player_name FROM " + TABLE
-                        + " WHERE player_name=?" + nocase + " ORDER BY id DESC LIMIT 1", name);
-                if (r != null) return r;
-                return findIn(c, "SELECT related_uuid, related_name FROM " + TABLE
-                        + " WHERE related_name=?" + nocase + " AND related_uuid IS NOT NULL ORDER BY id DESC LIMIT 1", name);
-            });
-        } catch (SQLException ex) {
-            error("findPlayer", ex);
-            return null;
-        }
+    public String[] findPlayer(final String name) throws SQLException {
+        return withConnection(c -> {
+            String[] r = findIn(c, "SELECT player_uuid, player_name FROM " + TABLE
+                    + " WHERE player_name=?" + nocase() + " ORDER BY id DESC LIMIT 1", name);
+            if (r != null) return r;
+            return findIn(c, "SELECT related_uuid, related_name FROM " + TABLE
+                    + " WHERE related_name=?" + nocase() + " AND related_uuid IS NOT NULL ORDER BY id DESC LIMIT 1", name);
+        });
     }
 
     private static String[] findIn(Connection c, String sql, String name) throws SQLException {
@@ -268,93 +270,76 @@ public abstract class Database {
         return null;
     }
 
-    /** Tab tamamlama için loglarda geçen tüm oyuncu adları. */
-    public List<String> getAllPlayerNames(final int max) {
-        final String sql = "SELECT player_name FROM " + TABLE + " GROUP BY player_name"
-                + " UNION SELECT related_name FROM " + TABLE + " WHERE related_name IS NOT NULL GROUP BY related_name";
-        try {
-            return withConnection(c -> {
-                java.util.TreeSet<String> out = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-                try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-                    while (rs.next() && out.size() < max) {
-                        String n = rs.getString(1);
-                        if (n != null && !n.trim().isEmpty()) out.add(n);
-                    }
+    /**
+     * Alfabetik olarak verilen isimden sonra gelen ilk oyuncu adı.
+     * İsimler index üzerinde tek tek atlanarak gezilir; milyonlarca satırlık tabloda
+     * bile tam tarama yapılmaz ve veritabanı uzun süre kilitlenmez.
+     */
+    public String nextPlayerName(final String after) throws SQLException {
+        return withConnection(c -> {
+            try (PreparedStatement ps = c.prepareStatement("SELECT player_name FROM " + TABLE
+                    + " WHERE player_name > ?" + nocase() + " ORDER BY player_name" + nocase() + " LIMIT 1")) {
+                ps.setString(1, after);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? rs.getString(1) : null;
                 }
-                return new ArrayList<>(out);
-            });
-        } catch (SQLException ex) {
-            error("getAllPlayerNames", ex);
-            return Collections.emptyList();
-        }
+            }
+        });
     }
 
     // ── Yardımcılar ────────────────────────────────────────────────────────
 
-    private static String typeFilter(List<String> types, List<Object> params) {
-        if (types == null || types.isEmpty()) return "";
+    /**
+     * İki koşulun birleşimini sayfalar. Önce yalnız id + zaman index'ten okunur,
+     * satırın geri kalanı sadece gösterilecek kayıtlar için çekilir.
+     */
+    private List<LogEntry> queryPage(String whereA, String whereB, final List<Object> params,
+                                     int limit, int offset) throws SQLException {
+        String part = "SELECT id, timestamp AS ts FROM " + TABLE + " WHERE %s ORDER BY timestamp DESC, id DESC LIMIT ?";
+        final String sql = "SELECT " + LIGHT_COLUMNS + " FROM (SELECT u.id FROM ("
+                + "SELECT * FROM (" + String.format(part, whereA) + ") a UNION ALL "
+                + "SELECT * FROM (" + String.format(part, whereB) + ") b"
+                + ") u ORDER BY u.ts DESC, u.id DESC LIMIT ? OFFSET ?) p JOIN " + TABLE + " t ON t.id=p.id"
+                + " ORDER BY t.timestamp DESC, t.id DESC";
+        params.add(limit);
+        params.add(offset);
+        return withConnection(c -> {
+            List<LogEntry> out = new ArrayList<>();
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                bind(ps, params);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) out.add(map(rs));
+                }
+            }
+            return out;
+        });
+    }
+
+    private int queryCount(String whereA, String whereB, final List<Object> params) throws SQLException {
+        final String sql = "SELECT (SELECT COUNT(*) FROM " + TABLE + " WHERE " + whereA + ") + "
+                + "(SELECT COUNT(*) FROM " + TABLE + " WHERE " + whereB + ")";
+        return withConnection(c -> {
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                bind(ps, params);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() ? rs.getInt(1) : 0;
+                }
+            }
+        });
+    }
+
+    private static String typeFilter(List<String> types) {
+        if (types.isEmpty()) return "";
         StringBuilder sb = new StringBuilder(" AND event_type IN (");
-        for (int i = 0; i < types.size(); i++) {
-            sb.append(i == 0 ? "?" : ",?");
-            params.add(types.get(i));
-        }
+        for (int i = 0; i < types.size(); i++) sb.append(i == 0 ? "?" : ",?");
         return sb.append(')').toString();
     }
 
-    private void update(String op, final String sql, final Object... params) {
-        try {
-            withConnection(c -> {
-                try (PreparedStatement ps = c.prepareStatement(sql)) {
-                    bind(ps, params);
-                    ps.executeUpdate();
-                }
-                return null;
-            });
-        } catch (SQLException ex) {
-            error(op, ex);
-        }
-    }
-
-    private List<LogEntry> queryList(String op, final String sql, final Object... params) {
-        try {
-            return withConnection(c -> {
-                List<LogEntry> out = new ArrayList<>();
-                try (PreparedStatement ps = c.prepareStatement(sql)) {
-                    bind(ps, params);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) out.add(map(rs));
-                    }
-                }
-                return out;
-            });
-        } catch (SQLException ex) {
-            error(op, ex);
-            return Collections.emptyList();
-        }
-    }
-
-    private int queryInt(String op, final String sql, final Object... params) {
-        try {
-            return withConnection(c -> {
-                try (PreparedStatement ps = c.prepareStatement(sql)) {
-                    bind(ps, params);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        return rs.next() ? rs.getInt(1) : 0;
-                    }
-                }
-            });
-        } catch (SQLException ex) {
-            error(op, ex);
-            return 0;
-        }
-    }
-
-    private static void bind(PreparedStatement ps, Object[] params) throws SQLException {
-        for (int i = 0; i < params.length; i++) {
-            Object p = params[i];
+    private static void bind(PreparedStatement ps, List<Object> params) throws SQLException {
+        for (int i = 0; i < params.size(); i++) {
+            Object p = params.get(i);
             if (p instanceof Integer) ps.setInt(i + 1, (Integer) p);
-            else if (p instanceof Long) ps.setLong(i + 1, (Long) p);
-            else ps.setString(i + 1, p == null ? null : String.valueOf(p));
+            else ps.setString(i + 1, (String) p);
         }
     }
 
@@ -368,7 +353,6 @@ public abstract class Database {
         e.setRelatedName(rs.getString("related_name"));
         e.setItemMaterial(rs.getString("item_material"));
         e.setItemAmount(rs.getInt("item_amount"));
-        e.setItemSerialized(rs.getString("item_serialized"));
         e.setWorld(rs.getString("world"));
         e.setLocX(rs.getDouble("loc_x"));
         e.setLocY(rs.getDouble("loc_y"));
@@ -379,7 +363,133 @@ public abstract class Database {
         return e;
     }
 
-    protected void error(String op, Exception ex) {
-        plugin.getLogger().log(Level.WARNING, "Veritabanı hatası (" + op + "): " + ex.getMessage());
+    // ── Yazma işlemleri ────────────────────────────────────────────────────
+
+    /** Tek transaction içindeki yazma işlemleri. INSERT ifadesi grup boyunca yeniden kullanılır. */
+    public static final class WriteBatch implements AutoCloseable {
+
+        private static final String INSERT_COLUMNS =
+                "event_type,player_uuid,player_name,related_uuid,related_name,item_material,item_amount,"
+                + "item_serialized,world,loc_x,loc_y,loc_z,timestamp,entity_uuid,linked_id";
+
+        private final Connection c;
+        private final boolean mysql;
+        private PreparedStatement insert;
+
+        WriteBatch(Connection c, boolean mysql) {
+            this.c = c;
+            this.mysql = mysql;
+        }
+
+        /** @return üretilen id */
+        public int insert(LogEntry e) throws SQLException {
+            if (insert == null) {
+                String sql = "INSERT INTO " + TABLE + " (" + INSERT_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+                insert = mysql ? c.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS) : c.prepareStatement(sql);
+            }
+            insert.setString(1, e.getEventType());
+            insert.setString(2, e.getPlayerUUID());
+            insert.setString(3, e.getPlayerName());
+            insert.setString(4, e.getRelatedUUID());
+            insert.setString(5, e.getRelatedName());
+            insert.setString(6, e.getItemMaterial());
+            insert.setInt(7, e.getItemAmount());
+            insert.setString(8, e.getItemSerialized());
+            insert.setString(9, e.getWorld());
+            insert.setDouble(10, e.getLocX());
+            insert.setDouble(11, e.getLocY());
+            insert.setDouble(12, e.getLocZ());
+            insert.setLong(13, e.getTimestamp());
+            insert.setString(14, e.getEntityUUID());
+            insert.setInt(15, e.getLinkedId());
+            insert.executeUpdate();
+
+            if (mysql) {
+                try (ResultSet rs = insert.getGeneratedKeys()) {
+                    if (rs.next()) return rs.getInt(1);
+                }
+                throw new SQLException("Üretilen kayıt id'si okunamadı.");
+            }
+            // getGeneratedKeys sqlite-jdbc sürümleri arasında farklı davranır; bu her sürümde aynıdır.
+            try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery("SELECT last_insert_rowid()")) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+
+        /** Bu yer itemi için henüz kimsenin almadığı DROP / DEATH_DROP kayıtları (eskiden yeniye). */
+        public List<LogEntry> findPendingDrops(String entityUUID) throws SQLException {
+            List<LogEntry> out = new ArrayList<>();
+            if (entityUUID == null) return out;
+            try (PreparedStatement ps = c.prepareStatement("SELECT " + LIGHT_COLUMNS + " FROM " + TABLE
+                    + " t WHERE t.entity_uuid=? AND t.related_uuid IS NULL AND t.event_type IN " + DROP_TYPES
+                    + " ORDER BY t.id ASC LIMIT 128")) {
+                ps.setString(1, entityUUID);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) out.add(map(rs));
+                }
+            }
+            return out;
+        }
+
+        /** Bir atma kaydını alan kişiyle ve alış kaydıyla ilişkilendirir. */
+        public void linkDrop(int dropId, int pickupId, String pickerUUID, String pickerName) throws SQLException {
+            try (PreparedStatement ps = c.prepareStatement("UPDATE " + TABLE
+                    + " SET linked_id=?, related_uuid=?, related_name=? WHERE id=?")) {
+                ps.setInt(1, pickupId);
+                ps.setString(2, pickerUUID);
+                ps.setString(3, pickerName);
+                ps.setInt(4, dropId);
+                ps.executeUpdate();
+            }
+        }
+
+        /**
+         * Yığının sadece bir kısmı alındığında atma kaydını ikiye böler:
+         * mevcut kayıt alınan miktarı, yeni kayıt hâlâ yerde duran kalanı gösterir.
+         */
+        public void splitDrop(int dropId, int takenAmount, int restAmount) throws SQLException {
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO " + TABLE + " (" + INSERT_COLUMNS + ")"
+                    + " SELECT " + INSERT_COLUMNS.replace("item_amount", "?") + " FROM " + TABLE + " WHERE id=?")) {
+                ps.setInt(1, restAmount);
+                ps.setInt(2, dropId);
+                ps.executeUpdate();
+            }
+            try (PreparedStatement ps = c.prepareStatement("UPDATE " + TABLE + " SET item_amount=? WHERE id=?")) {
+                ps.setInt(1, takenAmount);
+                ps.setInt(2, dropId);
+                ps.executeUpdate();
+            }
+        }
+
+        /** Item birleşmesinde bekleyen düşüş kayıtlarını hedef yer itemine taşır. */
+        public void reassignEntity(String oldEntity, String newEntity) throws SQLException {
+            try (PreparedStatement ps = c.prepareStatement("UPDATE " + TABLE + " SET entity_uuid=? WHERE entity_uuid=?"
+                    + " AND related_uuid IS NULL AND event_type IN " + DROP_TYPES)) {
+                ps.setString(1, newEntity);
+                ps.setString(2, oldEntity);
+                ps.executeUpdate();
+            }
+        }
+
+        /** Eski kayıtları parça parça siler ki uzun kilit oluşmasın. @return silinen satır sayısı */
+        public int purgeChunk(long before, int max) throws SQLException {
+            String sql = mysql
+                    ? "DELETE FROM " + TABLE + " WHERE timestamp < ? ORDER BY timestamp LIMIT " + max
+                    : "DELETE FROM " + TABLE + " WHERE id IN (SELECT id FROM " + TABLE + " WHERE timestamp < ? LIMIT " + max + ")";
+            try (PreparedStatement ps = c.prepareStatement(sql)) {
+                ps.setLong(1, before);
+                return ps.executeUpdate();
+            }
+        }
+
+        @Override
+        public void close() {
+            if (insert == null) return;
+            try {
+                insert.close();
+            } catch (SQLException ignored) {
+            }
+        }
     }
 }

@@ -7,3 +7,7 @@ target/
 .settings/
 dependency-reduced-pom.xml
 *.log
+node_modules/
+package-lock.json
+/run/
+/jars/

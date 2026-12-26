@@ -2,9 +2,16 @@ package com.jestron.itemlog.config;
 
 import com.jestron.itemlog.ItemLog;
 import com.jestron.itemlog.util.Text;
+import org.bukkit.Bukkit;
 import org.bukkit.Material;
-import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.InvalidConfigurationException;
+import org.bukkit.configuration.file.YamlConfiguration;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -22,6 +29,7 @@ public final class ConfigManager {
 
     private final ItemLog plugin;
     private volatile Settings settings;
+    private YamlConfiguration raw;
 
     public ConfigManager(ItemLog plugin) {
         this.plugin = plugin;
@@ -31,11 +39,21 @@ public final class ConfigManager {
         return settings;
     }
 
-    public void reload() {
+    /** Dosyadaki ham değerler (veritabanı ayarları için). */
+    public YamlConfiguration raw() {
+        return raw;
+    }
+
+    /**
+     * Dosya bozuksa istisna fırlatır ve o an geçerli ayarlara dokunmaz; böylece hatalı bir
+     * girinti yüzünden sunucu fark edilmeden varsayılan ayarlarla loglamaya başlamaz.
+     */
+    public void reload() throws IOException, InvalidConfigurationException {
         plugin.saveDefaultConfig();
-        plugin.reloadConfig();
-        FileConfiguration c = plugin.getConfig();
+        YamlConfiguration c = new YamlConfiguration();
+        c.load(new File(plugin.getDataFolder(), "config.yml"));
         Logger log = plugin.getLogger();
+        reportMissingKeys(c, log);
 
         Set<Material> materials = parseMaterials(c.getStringList("tracked-items"), log);
         List<TrackedZone> zones = parseZones(c.getMapList("tracked-zones"), log);
@@ -59,7 +77,6 @@ public final class ConfigManager {
         }
 
         int retention = Math.max(0, c.getInt("settings.retention-days", 0));
-        long refreshSeconds = Math.max(30L, c.getLong("settings.name-cache-refresh-seconds", 300L));
 
         settings = new Settings(
                 materials,
@@ -70,13 +87,31 @@ public final class ConfigManager {
                 c.getBoolean("settings.log-unlinked-pickups", true),
                 c.getBoolean("settings.show-shulker-contents", true),
                 retention,
-                refreshSeconds * 20L,
                 formatter.withZone(zone),
                 Text.color(c.getString("messages.prefix", "&8[&5ItemLog&8] "))
         );
 
+        raw = c;
+
         log.info(materials.size() + " materyal takip ediliyor, "
                 + (zones.isEmpty() ? "bölge filtresi yok (her yer)." : zones.size() + " bölge filtresi aktif."));
+    }
+
+    /** Eklenti güncellendiğinde eski config'te olmayan yeni ayarları bildirir (varsayılanları kullanılır). */
+    private void reportMissingKeys(YamlConfiguration c, Logger log) throws IOException, InvalidConfigurationException {
+        InputStream in = plugin.getResource("config.yml");
+        if (in == null) return;
+        YamlConfiguration defaults = new YamlConfiguration();
+        try (InputStreamReader reader = new InputStreamReader(in, StandardCharsets.UTF_8)) {
+            defaults.load(reader);
+        }
+        List<String> missing = new ArrayList<>();
+        for (String key : defaults.getKeys(true)) {
+            if (!defaults.isConfigurationSection(key) && !c.isSet(key) && !key.equals("config-version")) missing.add(key);
+        }
+        if (!missing.isEmpty()) {
+            log.info("config.yml içinde olmayan ayarlar varsayılan değerle çalışıyor: " + String.join(", ", missing));
+        }
     }
 
     // ── Materyaller ─────────────────────────────────────────────────────────
@@ -160,6 +195,10 @@ public final class ConfigManager {
             }
             zones.add(zone);
             log.info("Bölge: " + zone.describe());
+            if (Bukkit.getWorld(world) == null) {
+                log.warning("Bölge #" + index + ": '" + world + "' adında yüklü bir dünya şu an yok. Adı kontrol edin"
+                        + " (dünya sonradan yüklenecekse sorun değil).");
+            }
         }
         return Collections.unmodifiableList(zones);
     }

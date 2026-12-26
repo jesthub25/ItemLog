@@ -24,14 +24,13 @@ public final class Settings {
     private final boolean logUnlinkedPickups;
     private final boolean showShulkerContents;
     private final int     retentionDays;
-    private final long    nameCacheRefreshTicks;
     private final DateTimeFormatter dateFormatter;
     private final String  prefix;
 
     Settings(Set<Material> trackedMaterials, List<TrackedZone> zones,
              boolean logDrops, boolean logPickups, boolean logDeaths,
              boolean logUnlinkedPickups, boolean showShulkerContents,
-             int retentionDays, long nameCacheRefreshTicks,
+             int retentionDays,
              DateTimeFormatter dateFormatter, String prefix) {
         this.trackedMaterials = trackedMaterials;
         this.zones = zones;
@@ -41,7 +40,6 @@ public final class Settings {
         this.logUnlinkedPickups = logUnlinkedPickups;
         this.showShulkerContents = showShulkerContents;
         this.retentionDays = retentionDays;
-        this.nameCacheRefreshTicks = nameCacheRefreshTicks;
         this.dateFormatter = dateFormatter;
         this.prefix = prefix;
     }
@@ -76,6 +74,5 @@ public final class Settings {
     public boolean isLogUnlinkedPickups()       { return logUnlinkedPickups; }
     public boolean isShowShulkerContents()      { return showShulkerContents; }
     public int  getRetentionDays()              { return retentionDays; }
-    public long getNameCacheRefreshTicks()      { return nameCacheRefreshTicks; }
     public String getPrefix()                   { return prefix; }
 }

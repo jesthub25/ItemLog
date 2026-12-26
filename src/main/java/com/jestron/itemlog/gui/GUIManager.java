@@ -110,20 +110,28 @@ public final class GUIManager {
             int page = 0;
             int pages = 1;
             List<LogEntry> rows = Collections.emptyList();
+            boolean ok = false;
             try {
                 total = trade ? db.countTradeLogs(a, b) : db.countPlayerLogs(a, filters);
                 pages = Math.max(1, (total + PAGE_SIZE - 1) / PAGE_SIZE);
                 page = Math.min(requestedPage, pages - 1);
                 rows = trade ? db.getTradeLogs(a, b, PAGE_SIZE, page * PAGE_SIZE)
                              : db.getPlayerLogs(a, filters, PAGE_SIZE, page * PAGE_SIZE);
-            } catch (Throwable t) {
+                ok = true;
+            } catch (Exception t) {
                 plugin.getLogger().warning("GUI verisi yüklenemedi: " + t.getMessage());
             }
             final int fTotal = total, fPage = page, fPages = pages;
             final List<LogEntry> fRows = rows;
-            Bukkit.getScheduler().runTask(plugin, () -> {
+            final boolean loaded = ok;
+            plugin.sync(() -> {
                 s.setLoading(false);
                 if (!isActive(viewer, s)) return;
+                if (!loaded) {
+                    msg(viewer, "&cVeritabanına erişilemedi, ayrıntı konsolda.");
+                    if (s.getCurrentInventory() == null) sessions.remove(viewer.getUniqueId());
+                    return;
+                }
                 s.setTotal(fTotal);
                 s.setTotalPages(fPages);
                 s.setPage(fPage);
@@ -255,6 +263,34 @@ public final class GUIManager {
 
     // ── Detay ──────────────────────────────────────────────────────────────
 
+    /** Item verisi listede taşınmaz; tam kayıt sadece açılınca okunur. */
+    private void loadDetail(final Player p, final GUISession s, final int id) {
+        s.setLoading(true);
+        final Database db = plugin.getDatabase();
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            LogEntry result = null;
+            boolean ok = false;
+            try {
+                result = db.getById(id);
+                ok = true;
+            } catch (Exception ex) {
+                plugin.getLogger().warning("Kayıt #" + id + " okunamadı: " + ex.getMessage());
+            }
+            final LogEntry entry = result;
+            final boolean loaded = ok;
+            plugin.sync(() -> {
+                s.setLoading(false);
+                if (!isActive(p, s)) return;
+                if (entry == null) {
+                    msg(p, loaded ? "&cKayıt bulunamadı (silinmiş olabilir)."
+                                  : "&cVeritabanına erişilemedi, ayrıntı konsolda.");
+                    return;
+                }
+                renderDetail(p, s, entry);
+            });
+        });
+    }
+
     private void renderDetail(Player viewer, GUISession s, LogEntry e) {
         s.setDetail(e);
         Settings set = plugin.getConfigManager().get();
@@ -309,7 +345,8 @@ public final class GUIManager {
             Material m = Items.resolve(e.getItemMaterial());
             item = new ItemStack(m, Items.displayAmount(m, e.getItemAmount()));
         } else {
-            item = item.clone();
+            // Kısmi alışta kaydın miktarı, saklanan yığının miktarından küçük olabilir.
+            item.setAmount(Items.displayAmount(item.getType(), e.getItemAmount()));
         }
         if (set.isShowShulkerContents() && ShulkerUtil.isShulker(item.getType())) {
             List<String> extra = ShulkerUtil.contentsLore(item);
@@ -327,7 +364,8 @@ public final class GUIManager {
     // ── Tıklamalar ─────────────────────────────────────────────────────────
 
     void handleClick(Player p, GUISession s, GUISession.Screen screen, int slot) {
-        if (s.isLoading()) return;
+        // Tıklama bir tick sonra işlenir: arada ekran değişmiş veya kapanmış olabilir.
+        if (s.isLoading() || !isActive(p, s) || s.getScreen() != screen) return;
         switch (screen) {
             case LIST:
                 clickList(p, s, slot);
@@ -346,7 +384,7 @@ public final class GUIManager {
     private void clickList(Player p, GUISession s, int slot) {
         if (slot < PAGE_SIZE) {
             List<LogEntry> rows = s.getEntries();
-            if (slot < rows.size()) renderDetail(p, s, rows.get(slot));
+            if (slot < rows.size()) loadDetail(p, s, rows.get(slot).getId());
             return;
         }
         switch (slot) {
@@ -416,22 +454,7 @@ public final class GUIManager {
                 give(p, e);
                 break;
             case D_LINKED:
-                if (e.getLinkedId() <= 0) break;
-                s.setLoading(true);
-                final int linkedId = e.getLinkedId();
-                final Database db = plugin.getDatabase();
-                Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-                    final LogEntry linked = db.getById(linkedId);
-                    Bukkit.getScheduler().runTask(plugin, () -> {
-                        s.setLoading(false);
-                        if (!isActive(p, s)) return;
-                        if (linked == null) {
-                            msg(p, "&cBağlı kayıt bulunamadı (silinmiş olabilir).");
-                            return;
-                        }
-                        renderDetail(p, s, linked);
-                    });
-                });
+                if (e.getLinkedId() > 0) loadDetail(p, s, e.getLinkedId());
                 break;
             case D_BACK:
                 renderList(p, s);
@@ -470,14 +493,16 @@ public final class GUIManager {
             msg(p, "&cItem verisi okunamadı (bu sürümde desteklenmiyor olabilir).");
             return;
         }
+        final int amount = Math.max(1, e.getItemAmount());
+        item.setAmount(amount);
         Map<Integer, ItemStack> left = p.getInventory().addItem(item.clone());
         for (ItemStack rest : left.values()) {
             p.getWorld().dropItemNaturally(p.getLocation(), rest);
         }
-        msg(p, "&a★ Kopya eklendi: &f" + Text.material(item.getType().name()) + " x" + item.getAmount()
+        msg(p, "&a★ Kopya eklendi: &f" + Text.material(item.getType().name()) + " x" + amount
                 + (left.isEmpty() ? "" : " &7(envanter dolu, kalanı yere bırakıldı)"));
         plugin.getLogger().info(p.getName() + " kayıt #" + e.getId() + " için item kopyası aldı ("
-                + item.getType().name() + " x" + item.getAmount() + ").");
+                + item.getType().name() + " x" + amount + ").");
     }
 
     // ── Ortak ──────────────────────────────────────────────────────────────
