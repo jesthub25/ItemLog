@@ -44,9 +44,24 @@ mvn clean package
 # çıktı: target/ItemLog-<sürüm>.jar
 ```
 
+Her değişiklikte Spigot / Paper / Purpur sunucuları gerçekten başlatılıp botlarla denenir ("Sunucu testleri").
+
 Her `v*` etiketi GitHub Actions ile derlenip otomatik olarak release'e eklenir.
 
 ## Sürüm notları
+
+### 1.2.0
+- **Düzeltme:** Envanter dolduğu için yığının bir kısmı alınınca miktar yanlış yazılıyor, kalanı alan kişi atana bağlanmıyordu. Artık her parça ayrı izlenir.
+- **Düzeltme:** Farklı oyuncuların attığı itemler yerde birleşince alış yalnız ilk atana yazılıyordu. Artık her atan için ayrı kayıt oluşur.
+- **Düzeltme:** 1.16–1.17'de `/give` komutu sahte "yere atma" kaydı üretiyordu.
+- **Düzeltme:** Paper'da başka bir eklentinin iptal ettiği ölümler de loglanıyordu.
+- **Düzeltme:** Ölüm düşüşleri yerdeki itemle doğduğu anda eşleşir (yakın taramasında kaçan/karışan olabiliyordu).
+- **Düzeltme:** `config.yml` bozukken reload sessizce varsayılan ayarlara dönüyordu. Artık hata gösterilir, eski ayarlar korunur.
+- **Düzeltme:** Veritabanı kısa süre erişilemezse loglar kayboluyordu. Artık bellekte bekler, bağlantı gelince yazılır.
+- **Düzeltme:** MySQL bağlantı zaman aşımı tüm sunucuyu (diğer eklentileri) etkiliyordu.
+- **Hız:** Loglar toplu transaction ile yazılır; liste sorgusu 500 bin kayıtta ~186 ms → ~0,1 ms; isim önbelleği tabloyu düzenli taramaz; sandık tıklamalarında gereksiz blok kopyası alınmaz; eski kayıt temizliği parça parça yapılır.
+- `settings.name-cache-refresh-seconds` kaldırıldı (artık gerekmiyor, eski config'te kalması sorun değil).
+- 1.16.5 – 1.21.11 arası 17 gerçek sunucuda botlarla otomatik test eklendi (`test/integration`).
 
 ### 1.1.0
 - 1.16.5 – 1.21.x arası tüm Spigot tabanlı sunucularda çalışacak şekilde yeniden yazıldı (Adventure / InventoryView / Enchantment bağımlılığı kaldırıldı, Java 8 bytecode).
