@@ -48,11 +48,30 @@ public final class TrackingListener implements Listener {
         }
     }
 
+    /** Atılmış ama henüz doğrulanmamış item (bkz. onDrop). */
+    private static final class PendingDrop {
+        final Actor who;
+        final Item entity;
+        final ItemStack stack;
+        final Location loc;
+
+        PendingDrop(Actor who, Item entity, ItemStack stack, Location loc) {
+            this.who = who;
+            this.entity = entity;
+            this.stack = stack;
+            this.loc = loc;
+        }
+    }
+
+    /** Sunucunun "asla alınamaz" işareti. */
+    private static final int NEVER_PICKUP_DELAY = 32767;
+
     private final ItemLog plugin;
     private final LogService logs;
     /** Atma kaydı olan yer itemlerini işaretler; kaydı olmayan (mob, çiftlik) birleşmelerde veritabanına gidilmez. */
     private final NamespacedKey loggedKey;
     private final List<PendingDeath> deaths = new ArrayList<>();
+    private final List<PendingDrop> drops = new ArrayList<>();
 
     public TrackingListener(ItemLog plugin, LogService logs) {
         this.plugin = plugin;
@@ -79,7 +98,20 @@ public final class TrackingListener implements Listener {
         if (!s.isInZone(loc)) return;
 
         mark(entity);
-        logs.logDrop(LogEntry.DROP, new Actor(event.getPlayer()), entity.getUniqueId(), stack.clone(), loc);
+        // 1.16–1.17'de /give, alma animasyonu için 1 adetlik sahte bir "atma" olayı üretir ve o itemi
+        // olaydan hemen sonra alınamaz yapar. Ayırt edebilmek için kayıt bir sonraki tick'te yazılır.
+        drops.add(new PendingDrop(new Actor(event.getPlayer()), entity, stack.clone(), loc));
+        if (drops.size() == 1) plugin.getServer().getScheduler().runTask(plugin, this::flushDrops);
+    }
+
+    /** Alma ve birleşmeden önce de çağrılır ki atma kaydı her zaman önce yazılsın. */
+    private void flushDrops() {
+        if (drops.isEmpty()) return;
+        for (PendingDrop d : drops) {
+            if (d.entity.getPickupDelay() >= NEVER_PICKUP_DELAY) continue;
+            logs.logDrop(LogEntry.DROP, d.who, d.entity.getUniqueId(), d.stack, d.loc);
+        }
+        drops.clear();
     }
 
     // ── Alma ───────────────────────────────────────────────────────────────
@@ -95,6 +127,7 @@ public final class TrackingListener implements Listener {
         ItemStack stack = entity.getItemStack();
         if (!s.isTracked(stack.getType())) return;
 
+        flushDrops();
         // Bölge filtresi serviste uygulanır: bölge içinde atılmış bir item
         // bölge dışında alınırsa da zincir tamamlanmalı.
         logs.logPickup(new Actor((Player) event.getEntity()), entity.getUniqueId(), stack.clone(),
@@ -108,6 +141,7 @@ public final class TrackingListener implements Listener {
         Item from = event.getEntity();
         if (!plugin.getConfigManager().get().isTracked(from.getItemStack().getType())) return;
         if (!from.getPersistentDataContainer().has(loggedKey, PersistentDataType.BYTE)) return;
+        flushDrops();
         Item to = event.getTarget();
         mark(to);
         logs.reassignEntity(from.getUniqueId(), to.getUniqueId());
@@ -160,8 +194,9 @@ public final class TrackingListener implements Listener {
         }
     }
 
-    /** Kapanışta da çağrılır ki aynı tick'te ölen oyuncunun kaydı kaybolmasın. */
+    /** Kapanışta çağrılır ki aynı tick'teki atma ve ölüm kayıtları kaybolmasın. */
     public void flushAll() {
+        flushDrops();
         for (PendingDeath d : new ArrayList<>(deaths)) flush(d);
     }
 

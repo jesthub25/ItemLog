@@ -15,7 +15,11 @@ case "$platform" in
   spigot)
     work=$(mktemp -d); cd "$work"
     get "https://hub.spigotmc.org/jenkins/job/BuildTools/lastSuccessfulBuild/artifact/target/BuildTools.jar" -o BuildTools.jar
-    java -jar BuildTools.jar --rev "$version" --output-dir "$work/out" > build.log 2>&1 || { tail -40 build.log; exit 1; }
+    for try in 1 2 3; do   # spigotmc.org arada bir bağlantıyı reddediyor
+      java -jar BuildTools.jar --rev "$version" --output-dir "$work/out" > build.log 2>&1 && break
+      [ "$try" = 3 ] && { tail -40 build.log; exit 1; }
+      sleep 30
+    done
     cp "$work"/out/spigot-*.jar "$out" ;;
 esac
 ls -l "$out"

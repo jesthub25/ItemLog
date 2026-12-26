@@ -180,7 +180,9 @@ async function scenarios () {
   await give(ali, 'netherite_sword', 1)
   await toss(ali, 'netherite_sword')
   const drop = await until('drop', () => rows("event_type='DROP' AND item_material='NETHERITE_SWORD'")[0])
+  check('/give sahte atma kaydı üretmiyor', rows("item_material='NETHERITE_SWORD'").length === 1, rows("item_material='NETHERITE_SWORD'"))
   check('Atma kaydedildi', drop && drop.player_name === 'Ali' && drop.related_name === null, drop)
+  await sleep(1500)
   cmd(`tp Ali ${X - 15} ${Y} ${Z + 15}`)
   await toItem('Veli')
   const pick = await until('pick', () => rows("event_type='PICKUP' AND item_material='NETHERITE_SWORD'")[0])
@@ -217,9 +219,10 @@ async function scenarios () {
   await give(can, 'golden_apple', 5)
   await toss(ali, 'golden_apple')
   await toss(can, 'golden_apple')
-  await sleep(500)
-  cmd(`tp @e[type=item] ${X} ${Y} ${Z + 15}`)
+  await sleep(1500)
+  let ticks = 0
   const merged = await until('merge', () => {
+    if (ticks++ % 15 === 0) cmd(`tp @e[type=item] ${X} ${Y} ${Z + 15}`)
     const r = rows("event_type='DROP' AND item_material='GOLDEN_APPLE'")
     return r.length === 2 && r[0].entity_uuid === r[1].entity_uuid && r
   }, 15000)
